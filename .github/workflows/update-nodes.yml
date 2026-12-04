@@ -1,0 +1,119 @@
+name: Update CDN nodes
+
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Show proposed changes without publishing a pull request
+        type: boolean
+        default: true
+
+concurrency:
+  group: update-cdn-nodes
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ${{ vars.NODE_UPDATE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check alternate-day schedule
+        id: schedule
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT_NAME" == workflow_dispatch ]] || (( ($(date -u +%s) / 86400) % 2 == 0 )); then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.schedule.outputs.run == 'true'
+        with:
+          ref: master
+      - name: Select DB-IP snapshot month
+        id: dbip
+        if: steps.schedule.outputs.run == 'true'
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore DB-IP Lite databases
+        id: dbip-cache
+        if: steps.schedule.outputs.run == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/cdn-dbip
+          key: dbip-lite-mmdb-${{ steps.dbip.outputs.month }}
+      - name: Download DB-IP Lite databases
+        if: steps.schedule.outputs.run == 'true' && steps.dbip-cache.outputs.cache-hit != 'true'
+        env:
+          DBIP_MONTH: ${{ steps.dbip.outputs.month }}
+        run: |
+          db_dir="$RUNNER_TEMP/cdn-dbip"
+          mkdir -p "$db_dir"
+          for kind in city asn; do
+            curl -fsSL --proto '=https' --retry 2 --max-time 180 \
+              "https://download.db-ip.com/free/dbip-$kind-lite-$DBIP_MONTH.mmdb.gz" \
+              -o "$db_dir/$kind.mmdb.gz"
+            gzip -dc "$db_dir/$kind.mmdb.gz" > "$db_dir/$kind.mmdb.tmp"
+            mv "$db_dir/$kind.mmdb.tmp" "$db_dir/$kind.mmdb"
+            rm "$db_dir/$kind.mmdb.gz"
+          done
+      - name: Cache DB-IP Lite databases
+        if: steps.schedule.outputs.run == 'true' && steps.dbip-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/cdn-dbip
+          key: dbip-lite-mmdb-${{ steps.dbip.outputs.month }}
+      - name: Install MMDB reader
+        if: steps.schedule.outputs.run == 'true'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cdn-node-venv"
+          "$RUNNER_TEMP/cdn-node-venv/bin/python" -m pip install -r scripts/requirements-update-nodes.txt
+      - name: Discover and validate nodes
+        id: refresh
+        if: steps.schedule.outputs.run == 'true'
+        env:
+          GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}
+          GENSHIN_DOWNLOAD_ENDPOINT: ${{ vars.GENSHIN_DOWNLOAD_ENDPOINT }}
+          ARKNIGHTS_DOWNLOAD_ENDPOINT: ${{ vars.ARKNIGHTS_DOWNLOAD_ENDPOINT }}
+        run: |
+          report="$RUNNER_TEMP/cdn-node-report.md"
+          status=0
+          "$RUNNER_TEMP/cdn-node-venv/bin/python" scripts/update_nodes.py \
+            --dbip-dir "$RUNNER_TEMP/cdn-dbip" > "$report" 2>&1 || status=$?
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if ! git diff --quiet -- conf/nodes.json conf/nodes_v6.json conf/nodes_internation.json; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            {
+              echo '### Proposed configuration diff'
+              echo '~~~diff'
+              git diff -- conf/nodes.json conf/nodes_v6.json conf/nodes_internation.json
+              echo '~~~'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Create or update pull request
+        if: >-
+          steps.schedule.outputs.run == 'true' &&
+          (github.event_name == 'schedule' || !inputs.dry_run) &&
+          (steps.refresh.outputs.changed == 'true' || steps.refresh.outputs.status == '0')
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
+        with:
+          base: master
+          branch: automation/update-cdn-nodes
+          delete-branch: true
+          add-paths: |
+            conf/nodes.json
+            conf/nodes_v6.json
+            conf/nodes_internation.json
+          commit-message: Update validated CDN nodes and APK URLs
+          title: Update validated CDN nodes and APK URLs
+          body-path: ${{ runner.temp }}/cdn-node-report.md
+      - name: Report incomplete coverage
+        if: steps.refresh.outputs.status != '' && steps.refresh.outputs.status != '0'
+        run: |
+          echo "::error::Some CDN configurations could not be fully verified. See the job summary."
+          exit 1
